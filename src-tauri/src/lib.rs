@@ -1,6 +1,7 @@
 //! Tauri desktop shell for Softube MS Bridge. Spawns `bridge_core::runtime` as a managed
 //! background task and exposes it to the webview via commands + events.
 mod cli_args;
+mod legacy_import;
 mod presets;
 mod status_gather;
 mod update_checker;
@@ -466,6 +467,22 @@ pub fn run() {
             // will just fail to find anything there and return None, and later save attempts
             // will fail too, both already handled as no-ops/logged errors rather than panics.
             let config_dir = app.path().app_config_dir()?;
+            // Must run before the config is loaded below.
+            if let Ok(user_config_dir) = app.path().config_dir() {
+                let report = legacy_import::import_legacy_settings(
+                    &user_config_dir.join(legacy_import::LEGACY_APP_DIR_NAME),
+                    &config_dir,
+                );
+                if report.config || report.presets > 0 {
+                    eprintln!(
+                        "[config] Imported from the old app: settings: {}, presets: {}",
+                        report.config, report.presets
+                    );
+                }
+                for error in &report.errors {
+                    eprintln!("[config] Import from the old app: {error}");
+                }
+            }
             let config_path = std::fs::create_dir_all(&config_dir)
                 .map(|_| bridge_config::config_file_path(&config_dir))
                 .unwrap_or_else(|e| {
