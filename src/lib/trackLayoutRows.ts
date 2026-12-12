@@ -196,14 +196,15 @@ export function moveArrayItem<T>(arr: T[], fromIndex: number, toIndex: number): 
   return copy;
 }
 
-export function labelFor(kind: "input" | "bus", row: Row): string {
-  const a = row[0];
-  const b = row.length === 2 ? row[1] : null;
+/** "Ch 5+6 · OH L / OH R": the number, then whatever names the mixer has for it. */
+export function labelFor(kind: "input" | "bus", row: Row, names: string[] = []): string {
   const prefix = kind === "input" ? "Ch" : "Bus";
-  return b ? `${prefix} ${a}+${b}` : `${prefix} ${a}`;
+  const numbers = row.slice(0, 2);
+  const label = `${prefix} ${numbers.join("+")}`;
+  const named = [...new Set(numbers.map((n) => names[n - 1]).filter(Boolean))];
+  return named.length ? `${label} · ${named.join(" / ")}` : label;
 }
 
-export function labelForRest(kind: "input" | "bus", n: number): string {
-  const prefix = kind === "input" ? "Ch" : "Bus";
-  return `${prefix} ${n}`;
+export function labelForRest(kind: "input" | "bus", n: number, names: string[] = []): string {
+  return labelFor(kind, [n], names);
 }

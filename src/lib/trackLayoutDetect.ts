@@ -1,3 +1,5 @@
+import { flattenRowsToMax, type Row } from "./trackLayoutRows";
+
 interface ConsoleInformationChannelType {
   offset?: number;
   count?: number;
@@ -10,55 +12,99 @@ interface ConsoleInformation {
   channelTypes?: ConsoleInformationChannelType[];
 }
 
-/** Probes Mixing Station's `/console/information` over a direct WebSocket from the frontend
- * (viable since `tauri.conf.json`'s CSP is unset). Ported from
- * `app/renderer/renderer.js:1234-1279`. */
-export async function fetchMixingStationInformation(
-  wsUrl: string,
-  timeoutMs = 2500
-): Promise<unknown> {
+/** Channel names by editor number: index 0 is "Ch 1" / "Bus 1". Empty string = no name. */
+export interface ChannelNames {
+  inputs: string[];
+  buses: string[];
+}
+
+export interface MixerReading {
+  info: unknown;
+  names: ChannelNames;
+}
+
+const NAME_PATH = /^\/console\/data\/get\/ch\.(\d+)\.cfg\.name(\/val)?$/;
+
+/** Offsets of the input and bus channels among all of the mixer's channels. */
+function channelRanges(info: unknown) {
+  const types = (info as ConsoleInformation | null)?.channelTypes ?? [];
+  const { inputCount, busCount } = inferCountsFromInformation(info);
+  const offsetOf = (type: number) => types.find((ct) => ct?.type === type)?.offset;
+  const range = (offset: number | undefined, count: number) =>
+    offset === undefined ? [] : Array.from({ length: count }, (_, i) => offset + i);
+  return { inputs: range(offsetOf(0), inputCount), buses: range(offsetOf(4), busCount) };
+}
+
+/** Reads `/console/information`, then the input and bus names, over a direct WebSocket from
+ * the frontend (viable since `tauri.conf.json`'s CSP is unset). Rejects only when the
+ * information never arrives; names still missing at the timeout stay empty. */
+export async function readMixer(wsUrl: string, timeoutMs = 2500): Promise<MixerReading> {
   return await new Promise((resolve, reject) => {
     let settled = false;
+    let info: unknown;
+    let ranges: ReturnType<typeof channelRanges> | null = null;
+    const names = new Map<number, string>();
+    const pending = new Set<number>();
     const ws = new WebSocket(wsUrl);
 
     const timer = setTimeout(() => {
-      if (settled) return;
+      if (ranges) finish();
+      else fail("Timeout while waiting for /console/information");
+    }, timeoutMs);
+
+    function close(): boolean {
+      if (settled) return false;
       settled = true;
+      clearTimeout(timer);
       try {
         ws.close();
       } catch {
         // ignore
       }
-      reject(new Error("Timeout while waiting for /console/information"));
-    }, timeoutMs);
+      return true;
+    }
 
-    ws.addEventListener("open", () => {
-      ws.send(JSON.stringify({ path: "/console/information", method: "GET" }));
-    });
+    function fail(message: string) {
+      if (close()) reject(new Error(message));
+    }
+
+    function finish() {
+      if (!close()) return;
+      const named = (channels: number[]) => channels.map((ch) => names.get(ch) ?? "");
+      resolve({ info, names: { inputs: named(ranges!.inputs), buses: named(ranges!.buses) } });
+    }
+
+    const get = (path: string) => ws.send(JSON.stringify({ path, method: "GET" }));
+
+    ws.addEventListener("open", () => get("/console/information"));
 
     ws.addEventListener("message", (evt: MessageEvent) => {
       if (settled) return;
       try {
         const msg = JSON.parse(typeof evt.data === "string" ? evt.data : String(evt.data));
-        if (!msg || msg.path !== "/console/information") return;
-        settled = true;
-        clearTimeout(timer);
-        try {
-          ws.close();
-        } catch {
-          // ignore
+        if (!ranges) {
+          if (msg?.path !== "/console/information") return;
+          info = msg.body ?? msg;
+          ranges = channelRanges(info);
+          for (const ch of [...ranges.inputs, ...ranges.buses]) {
+            pending.add(ch);
+            get(`/console/data/get/ch.${ch}.cfg.name/val`);
+          }
+        } else {
+          const match = NAME_PATH.exec(String(msg?.path));
+          if (!match) return;
+          names.set(Number(match[1]), String(msg.body?.value ?? "").trim());
+          pending.delete(Number(match[1]));
         }
-        resolve(msg.body ?? msg);
+        if (pending.size === 0) finish();
       } catch {
         // ignore non-JSON
       }
     });
 
     ws.addEventListener("error", () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(new Error("Failed to connect to Mixing Station WebSocket"));
+      if (ranges) finish();
+      else fail("Failed to connect to Mixing Station WebSocket");
     });
   });
 }
@@ -109,4 +155,22 @@ export function inferCountsFromInformation(info: unknown): {
   const busCount = buses ? clampInt(buses.count, 1, 512) : 16;
 
   return { inputCount, busCount };
+}
+
+/** Editor totals for the connected mixer, or null when it reports no channel types (so the
+ * 32/16 fallback never replaces a known total). A total never drops below a number the layout
+ * or the sends already use, so reading the mixer alone never alters either. */
+export function totalsFromMixer(
+  info: unknown,
+  inputRows: Row[],
+  busRows: Row[],
+  sends: number[]
+): { inputTotalCount: number; busTotalCount: number } | null {
+  const types = (info as ConsoleInformation | null)?.channelTypes;
+  if (!Array.isArray(types) || types.length === 0) return null;
+  const { inputCount, busCount } = inferCountsFromInformation(info);
+  return {
+    inputTotalCount: Math.max(inputCount, flattenRowsToMax(inputRows)),
+    busTotalCount: Math.max(busCount, flattenRowsToMax(busRows), ...sends),
+  };
 }

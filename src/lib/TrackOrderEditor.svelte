@@ -22,11 +22,13 @@
     rows,
     totalCount,
     onRowsChange,
+    names,
   }: {
     kind: "input" | "bus";
     rows: Row[];
     totalCount: number;
     onRowsChange: (rows: Row[]) => void;
+    names: string[];
   } = $props();
 
   const countLabelKey = $derived(
@@ -149,7 +151,7 @@
             ondragend={() => (dragPayload = null)}
           >
             <div class="chip">
-              <strong>{labelFor(kind, row)}</strong>
+              <strong>{labelFor(kind, row, names)}</strong>
               <span class="muted">
                 {row.length === 2 ? t("trackLayout.stereo") : t("trackLayout.mono")}
               </span>
@@ -206,7 +208,7 @@
             onclick={() => handleChipClick(n)}
             title={t("trackLayout.restDragHint")}
           >
-            {labelForRest(kind, n)}
+            {labelForRest(kind, n, names)}
           </button>
         {:else}
           <div class="muted small">{t("trackLayout.restEmpty")}</div>

@@ -205,3 +205,23 @@ describe("labelFor / labelForRest", () => {
     expect(labelForRest("bus", 7)).toBe("Bus 7");
   });
 });
+
+describe("labels with channel names", () => {
+  const names = ["Vocal", "", "Keys", "Keys", "OH L", "OH R"];
+
+  it("adds the name after the number", () => {
+    expect(labelFor("input", [1], names)).toBe("Ch 1 · Vocal");
+    expect(labelForRest("bus", 3, names)).toBe("Bus 3 · Keys");
+  });
+
+  it("shows only the number when there is no name", () => {
+    expect(labelFor("input", [2], names)).toBe("Ch 2");
+    expect(labelForRest("input", 9, names)).toBe("Ch 9");
+  });
+
+  it("joins stereo names, once when both are equal", () => {
+    expect(labelFor("input", [5, 6], names)).toBe("Ch 5+6 · OH L / OH R");
+    expect(labelFor("bus", [3, 4], names)).toBe("Bus 3+4 · Keys");
+    expect(labelFor("input", [1, 2], names)).toBe("Ch 1+2 · Vocal");
+  });
+});

@@ -2,7 +2,7 @@
   import { t } from "./i18n.svelte";
   import type { Row } from "./trackLayoutRows";
   import { clampInt, computeRestNumbers, ensureRowsLength } from "./trackLayoutRows";
-  import { fetchMixingStationInformation, inferCountsFromInformation } from "./trackLayoutDetect";
+  import { inferCountsFromInformation, readMixer, type ChannelNames } from "./trackLayoutDetect";
   import TrackOrderEditor from "./TrackOrderEditor.svelte";
 
   const LAYOUT_TAB_STORAGE_KEY = "softubeMsBridge.layoutTab";
@@ -13,6 +13,8 @@
     inputTotalCount,
     busTotalCount,
     wsUrl,
+    names,
+    onNames,
     onChange,
   }: {
     inputRows: Row[];
@@ -20,6 +22,8 @@
     inputTotalCount: number;
     busTotalCount: number;
     wsUrl: string;
+    names: ChannelNames;
+    onNames: (names: ChannelNames) => void;
     onChange: (next: {
       inputRows: Row[];
       busRows: Row[];
@@ -96,7 +100,8 @@
     detecting = true;
     detectStatus = t("trackLayout.detecting");
     try {
-      const info = await fetchMixingStationInformation(wsUrl || "ws://localhost:8080");
+      const { info, names: read } = await readMixer(wsUrl || "ws://localhost:8080");
+      onNames(read);
       const { inputCount, busCount } = inferCountsFromInformation(info);
 
       const inputCustomCount = clampInt(inputRows.length, 0, inputCount);
@@ -166,6 +171,7 @@
       kind="input"
       rows={inputRows}
       totalCount={inputTotalCount}
+      names={names.inputs}
       onRowsChange={(rows) => emit({ inputRows: rows })}
     />
   </div>
@@ -174,6 +180,7 @@
       kind="bus"
       rows={busRows}
       totalCount={busTotalCount}
+      names={names.buses}
       onRowsChange={(rows) => emit({ busRows: rows })}
     />
   </div>

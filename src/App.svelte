@@ -21,12 +21,37 @@
     rowsToConfigBusOrder,
     rowsToConfigInputOrder,
   } from "./lib/trackLayoutRows";
+  import { readMixer, totalsFromMixer, type ChannelNames } from "./lib/trackLayoutDetect";
   import SendsColorsTab from "./lib/SendsColorsTab.svelte";
   import { normalizeC1SendMapping } from "./lib/sendsMapping";
   import PresetsTab from "./lib/PresetsTab.svelte";
 
   const INPUT_TOTAL_COUNT_STORAGE_KEY = "softubeMsBridge.inputTotalCount";
   const BUS_TOTAL_COUNT_STORAGE_KEY = "softubeMsBridge.busTotalCount";
+
+  // Last names read from the mixer, kept so the editor stays readable while it is offline.
+  const CHANNEL_NAMES_STORAGE_KEY = "softubeMsBridge.channelNames";
+
+  function loadChannelNames(): ChannelNames {
+    try {
+      const stored = JSON.parse(localStorage.getItem(CHANNEL_NAMES_STORAGE_KEY) ?? "null");
+      if (Array.isArray(stored?.inputs) && Array.isArray(stored?.buses)) return stored;
+    } catch {
+      // ignore
+    }
+    return { inputs: [], buses: [] };
+  }
+
+  let channelNames: ChannelNames = $state(loadChannelNames());
+
+  function handleChannelNames(next: ChannelNames) {
+    channelNames = next;
+    try {
+      localStorage.setItem(CHANNEL_NAMES_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  }
 
   function safeLocalStorageGetInt(key: string): number | null {
     try {
@@ -101,6 +126,34 @@
     if (!configLoaded || lifecycle !== "standby" || key === lastPersistedKey) return;
     const timer = setTimeout(flushDraftSave, 800);
     return () => clearTimeout(timer);
+  });
+
+  // Takes the channel totals and names from the mixer itself. Re-runs when Mixing Station or the URL may
+  // have changed, and on tab switches, which also retries after a failed read.
+  $effect(() => {
+    const url = wsUrl.trim() || lastKnownWsUrl;
+    void [activeTab, lifecycle, statusSnapshot?.mixingStation];
+    if (!configLoaded) return;
+    let stale = false;
+    const timer = setTimeout(async () => {
+      try {
+        const { info, names } = await readMixer(url);
+        if (stale) return;
+        const totals = totalsFromMixer(info, inputRows, busRows, sends);
+        if (!totals) return;
+        handleChannelNames(names);
+        inputTotalCount = totals.inputTotalCount;
+        busTotalCount = totals.busTotalCount;
+        safeLocalStorageSetTotal(INPUT_TOTAL_COUNT_STORAGE_KEY, inputTotalCount);
+        safeLocalStorageSetTotal(BUS_TOTAL_COUNT_STORAGE_KEY, busTotalCount);
+      } catch {
+        // Mixing Station is not reachable: keep the current totals.
+      }
+    }, 500);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
   });
 
   function currentPatch(): Required<BridgeConfigPatch> {
@@ -203,7 +256,7 @@
     const storedInputTotal = safeLocalStorageGetInt(INPUT_TOTAL_COUNT_STORAGE_KEY);
     const storedBusTotal = safeLocalStorageGetInt(BUS_TOTAL_COUNT_STORAGE_KEY);
     inputTotalCount = clampInt(Math.max(flattenRowsToMax(inputRowsRaw), storedInputTotal ?? 0) || 32, 1, 512);
-    busTotalCount = clampInt(Math.max(flattenRowsToMax(busRowsRaw), storedBusTotal ?? 0) || 16, 1, 512);
+    busTotalCount = clampInt(Math.max(flattenRowsToMax(busRowsRaw), storedBusTotal ?? 0, ...(config.c1SendToMsBusNumber ?? [])) || 16, 1, 512);
 
     sends = normalizeC1SendMapping(config.c1SendToMsBusNumber, busTotalCount);
     mainColor = config.console1MainColor;
@@ -488,6 +541,8 @@
         {inputTotalCount}
         {busTotalCount}
         {wsUrl}
+        names={channelNames}
+        onNames={handleChannelNames}
         onChange={handleTrackLayoutChange}
       />
     {:else if activeTab === "sendsColors"}
