@@ -372,6 +372,8 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bridge-config",
+ "core-foundation",
+ "coremidi",
  "futures-util",
  "midir",
  "rand",

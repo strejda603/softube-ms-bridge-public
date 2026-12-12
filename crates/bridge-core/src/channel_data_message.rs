@@ -27,7 +27,12 @@ pub fn parse_channel_data_get_message(msg: &Value) -> Option<ParsedChannelDataMe
 
     let mut parts = rest.splitn(2, '/');
     let path_part = parts.next().unwrap_or("");
-    let format_part = parts.next();
+    // `get` replies put the format in the path, subscription pushes only in `body.format`.
+    let format_part = parts.next().or_else(|| {
+        msg.get("body")
+            .and_then(|b| b.get("format"))
+            .and_then(Value::as_str)
+    });
     let format = if format_part == Some("norm") {
         MsFormat::Norm
     } else {
@@ -69,6 +74,17 @@ pub fn parse_channel_data_get_message(msg: &Value) -> Option<ParsedChannelDataMe
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Subscription pushes carry no format suffix in the path, only `body.format`.
+    #[test]
+    fn takes_format_from_body_when_path_has_no_suffix() {
+        let msg = json!({
+            "path": "/console/data/get/ch.0.mix.pan",
+            "body": {"format": "norm", "value": 0.5},
+        });
+        let parsed = parse_channel_data_get_message(&msg).unwrap();
+        assert_eq!(parsed.format, MsFormat::Norm);
+    }
 
     #[test]
     fn parses_val_format_with_body_value() {

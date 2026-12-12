@@ -4,9 +4,9 @@
 //! of keeping decision logic pure and testable even when the actions it decides on require I/O.
 //!
 //! See `index.js`'s `handleConsole1ControlJson` for the original this ports. Parsing
-//! `activeMeters` itself lives in `parse_active_meters` in this same file; applying it
-//! (`meteredObjectIds`, the metering2 subscribe request, `batchSendChangedMeters`) is
-//! `runtime.rs`'s job -- see `handle_active_meters_message` there.
+//! `activeTracks` itself lives in `parse_meter_request` in this same file; applying it
+//! (`meter indexes`, the metering2 subscribe request, `batchSendChangedMeters`) is
+//! `runtime.rs`'s job -- see `handle_active_tracks_message` there.
 
 use crate::lifecycle::Lifecycle;
 use serde_json::Value;
@@ -17,11 +17,12 @@ pub enum ParsedControlMessage {
     Enable,
     Disable,
     HandshakeAck,
+    HandshakeDenied,
 }
 
 /// Parse a Console 1 SysEx-decoded JSON payload's control-channel shape, if it has one.
-/// Returns `None` for anything else (including a track-update message, or an `activeMeters`
-/// message — see `parse_active_meters`, a separate function in this same file).
+/// Returns `None` for anything else (including a track-update message, or an `activeTracks`
+/// message — see `parse_meter_request`, a separate function in this same file).
 pub fn parse_control_message(parsed: &Value) -> Option<ParsedControlMessage> {
     if let Some(cmd) = parsed.get("cmd").and_then(|v| v.as_str()) {
         match cmd {
@@ -34,39 +35,48 @@ pub fn parse_control_message(parsed: &Value) -> Option<ParsedControlMessage> {
             _ => {}
         }
     }
-    if parsed
+    match parsed
         .get("handshake")
         .and_then(|h| h.get("ack"))
         .and_then(|a| a.as_bool())
-        == Some(true)
     {
-        return Some(ParsedControlMessage::HandshakeAck);
+        Some(true) => Some(ParsedControlMessage::HandshakeAck),
+        Some(false) => Some(ParsedControlMessage::HandshakeDenied),
+        None => None,
     }
-    None
 }
 
-/// Parses a Console 1 SysEx-decoded JSON payload's `activeMeters` field, if present — the
-/// list of track IDs hardware currently wants metered. Returns `None` if the field is absent
-/// or not a JSON array; non-string entries within the array are silently skipped (matches
-/// JS's `for (const trackId of parsed.activeMeters)` loop, which never validates entry type
-/// before calling `getObjectIdForTrackId`, which itself coerces via `String(trackId)` -- the
-/// practical distinction only matters for malformed/adversarial input, which real Console 1
-/// hardware never sends).
+/// How Console 1 wants its meters, which depends on its software version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeterTransport {
+    /// DAW protocol 1.3 (2.6.48+, `activeTracks`): 14-bit MIDI CC, see `meter_cc`.
+    MidiCc,
+    /// Older versions (`activeMeters`): a `meter` field inside `trackBatch`.
+    Sysex,
+}
+
+/// Parses a meter request, if present: `activeTracks` or the older `activeMeters`, each a list
+/// of track IDs. Which key Console 1 uses decides the transport, so no version bookkeeping is
+/// needed. Returns `None` if neither is an array.
 ///
-/// Deliberately independent of `parse_control_message`, not a variant of
-/// `ParsedControlMessage` -- see `index.js`'s `handleConsole1ControlJson` (`index.js:3023-3079`):
-/// `RESET`/`ENABLE`/`DISABLE` all `return` before ever reaching the `activeMeters` check, but a
-/// `handshake.ack` message does NOT `return`, so `activeMeters` can fire in the same message as
-/// a handshake ack. Callers must replicate that ordering themselves (see `runtime.rs`'s
-/// `handle_inbound_midi_message`) -- this function only does the parsing, not the dispatch
-/// ordering.
-pub fn parse_active_meters(parsed: &Value) -> Option<Vec<String>> {
-    let arr = parsed.get("activeMeters")?.as_array()?;
-    Some(
-        arr.iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect(),
-    )
+/// With CC meters a track's position in the list is its meter index, so non-string entries
+/// become empty strings rather than being dropped.
+///
+/// Deliberately independent of `parse_control_message`: `RESET`/`ENABLE`/`DISABLE` never reach
+/// this check, but a `handshake.ack` message can carry both. Callers replicate that ordering
+/// themselves (see `runtime.rs`'s `handle_inbound_midi_message`).
+pub fn parse_meter_request(parsed: &Value) -> Option<(MeterTransport, Vec<String>)> {
+    let (transport, arr) = [
+        ("activeTracks", MeterTransport::MidiCc),
+        ("activeMeters", MeterTransport::Sysex),
+    ]
+    .into_iter()
+    .find_map(|(key, transport)| Some((transport, parsed.get(key)?.as_array()?)))?;
+    let ids = arr
+        .iter()
+        .map(|v| v.as_str().unwrap_or_default().to_string())
+        .collect();
+    Some((transport, ids))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +84,8 @@ pub enum ControlAction {
     /// Disable OSD then resend the handshake (Console 1 cleared its object list, wants a
     /// full resend).
     ResendHandshake,
+    /// The handshake was denied: offer the other protocol version.
+    RetryHandshake,
     /// Force a full Console 1 re-sync — only meaningful while running (there's no Mixing
     /// Station data to resync from in standby).
     ScheduleFullResync,
@@ -101,6 +113,7 @@ pub fn decide_control_actions(
             }
             actions
         }
+        ParsedControlMessage::HandshakeDenied => vec![ControlAction::RetryHandshake],
         ParsedControlMessage::Enable => vec![ControlAction::EnableOsd],
         ParsedControlMessage::Disable => vec![ControlAction::DisableOsd],
         ParsedControlMessage::HandshakeAck => {
@@ -165,12 +178,19 @@ mod tests {
     }
 
     #[test]
-    fn parse_handshake_without_ack_true_is_not_a_control_message() {
+    fn parse_handshake_ack_false_is_a_denial() {
         assert_eq!(
             parse_control_message(&json!({"handshake": {"ack": false}})),
-            None
+            Some(ParsedControlMessage::HandshakeDenied)
         );
-        assert_eq!(parse_control_message(&json!({"handshake": {}})), None);
+        assert_eq!(
+            decide_control_actions(
+                ParsedControlMessage::HandshakeDenied,
+                Lifecycle::Standby,
+                false
+            ),
+            vec![ControlAction::RetryHandshake]
+        );
     }
 
     #[test]
@@ -181,54 +201,30 @@ mod tests {
         );
     }
 
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
-    fn parse_active_meters_extracts_track_id_list() {
+    fn active_tracks_asks_for_cc_meters_and_keeps_positions() {
         assert_eq!(
-            parse_active_meters(&json!({"activeMeters": ["ABCD1234", "EFGH5678"]})),
-            Some(vec!["ABCD1234".to_string(), "EFGH5678".to_string()])
+            parse_meter_request(&json!({"activeTracks": ["A", 42, null, "B"]})),
+            Some((MeterTransport::MidiCc, ids(&["A", "", "", "B"])))
         );
     }
 
     #[test]
-    fn parse_active_meters_handles_empty_array() {
+    fn active_meters_from_older_firmware_asks_for_sysex_meters() {
         assert_eq!(
-            parse_active_meters(&json!({"activeMeters": []})),
-            Some(vec![])
+            parse_meter_request(&json!({"activeMeters": ["A"]})),
+            Some((MeterTransport::Sysex, ids(&["A"])))
         );
     }
 
     #[test]
-    fn parse_active_meters_returns_none_when_field_absent() {
-        assert_eq!(parse_active_meters(&json!({"cmd": "RESET"})), None);
-    }
-
-    #[test]
-    fn parse_active_meters_skips_non_string_entries() {
-        assert_eq!(
-            parse_active_meters(&json!({"activeMeters": ["ABCD1234", 42, null, "EFGH5678"]})),
-            Some(vec!["ABCD1234".to_string(), "EFGH5678".to_string()])
-        );
-    }
-
-    #[test]
-    fn parse_active_meters_returns_none_when_field_is_not_an_array() {
-        assert_eq!(
-            parse_active_meters(&json!({"activeMeters": "not-an-array"})),
-            None
-        );
-    }
-
-    #[test]
-    fn active_meters_can_accompany_a_handshake_ack() {
-        let msg = json!({"handshake": {"ack": true}, "activeMeters": ["ABCD1234"]});
-        assert_eq!(
-            parse_control_message(&msg),
-            Some(ParsedControlMessage::HandshakeAck)
-        );
-        assert_eq!(
-            parse_active_meters(&msg),
-            Some(vec!["ABCD1234".to_string()])
-        );
+    fn no_meter_request_without_either_array() {
+        assert_eq!(parse_meter_request(&json!({"cmd": "RESET"})), None);
+        assert_eq!(parse_meter_request(&json!({"activeTracks": "x"})), None);
     }
 
     #[test]

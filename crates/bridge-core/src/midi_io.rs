@@ -9,19 +9,28 @@
 use midir::{Ignore, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 use std::time::Duration;
 
-pub const MIDI_PORT_RETRY_INTERVAL_MS: u64 = 2000;
-pub const DEFAULT_PREFERRED_PORT_NAMES: &[&str] = &["Console 1 Fader Mk III DAW"];
+pub const MIDI_PORT_RESCAN_INTERVAL_MS: u64 = 1000;
+/// Port name fragments in order of preference. First the virtual port of Softube On-Screen
+/// Display, the only one that accepts a handshake since 2.6.48; then the Fader's own port, which
+/// older versions use.
+pub const DEFAULT_PREFERRED_PORT_NAMES: &[&str] =
+    &["Softube OSD DAW", "Console 1 Fader Mk III DAW"];
 
-/// Find the index of the first port name containing any of `preferred` — pure substring
-/// matching, case-sensitive (matching JS's `.includes()`).
+/// Index of the port matching the most preferred of `preferred` -- pure, case-sensitive
+/// substring matching.
 pub fn find_matching_port_index(port_names: &[String], preferred: &[&str]) -> Option<usize> {
-    port_names
+    preferred
         .iter()
-        .position(|name| preferred.iter().any(|p| name.contains(p)))
+        .find_map(|wanted| port_names.iter().position(|name| name.contains(wanted)))
 }
 
-/// A message received from Console 1's MIDI input: `(timestamp_micros, raw_bytes)`.
-pub type InboundMidiMessage = (u64, Vec<u8>);
+/// What the MIDI thread reports to the bridge.
+pub enum MidiEvent {
+    /// A port pair was (re)connected; Console 1 may have lost everything it was sent.
+    Connected { port_name: String },
+    /// A raw message from Console 1.
+    Message(Vec<u8>),
+}
 
 /// A command to the dedicated MIDI I/O thread.
 pub enum MidiCommand {
@@ -42,19 +51,17 @@ pub struct MidiEngineHandle {
     pub join_handle: std::thread::JoinHandle<()>,
 }
 
-/// Open both Console 1 Fader MIDI ports (retrying every `MIDI_PORT_RETRY_INTERVAL_MS` until
-/// found — never gives up, matching `waitForConsole1MidiPorts`'s "the GUI may spawn this before
-/// the user has connected the Fader" rationale) on a dedicated OS thread, and bridge inbound
-/// messages out through `inbound_tx`. Returns once the thread is spawned (the thread itself
-/// blocks internally until ports are found).
+/// Spawn the MIDI thread. It connects to the best matching port pair, and keeps watching so it
+/// reconnects when the port disappears, is recreated, or a better one shows up. Never gives up --
+/// the GUI may start before the Fader or On-Screen Display does.
 pub async fn spawn_midi_engine(
     preferred_names: &'static [&'static str],
-    inbound_tx: tokio::sync::mpsc::UnboundedSender<InboundMidiMessage>,
+    event_tx: tokio::sync::mpsc::UnboundedSender<MidiEvent>,
 ) -> MidiEngineHandle {
     let (command_tx, command_rx) = std::sync::mpsc::channel::<MidiCommand>();
 
     let join_handle = std::thread::spawn(move || {
-        run_midi_io_thread(preferred_names, inbound_tx, command_rx);
+        run_midi_io_thread(preferred_names, event_tx, command_rx);
     });
 
     MidiEngineHandle {
@@ -63,115 +70,164 @@ pub async fn spawn_midi_engine(
     }
 }
 
-/// Outcome of [`run_discovery_loop`]: either a `Shutdown`/disconnect was seen before a
-/// connection was established, or a connection was established — bundled with any `Send`
-/// payloads that were queued (in arrival order) while discovery was still in progress, so the
-/// caller can flush them before treating the connection as ready for normal use.
-enum DiscoveryOutcome<C> {
-    ShutdownRequested,
-    Connected {
-        connection: C,
-        pending_sends: Vec<Vec<u8>>,
-    },
+/// Identity of the port pair currently best matching the preferred names. The ids change when a
+/// port is destroyed and recreated (Softube On-Screen Display restarting), even though the name
+/// stays the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PortKey {
+    name: String,
+    in_id: String,
+    out_id: String,
 }
 
-/// Drives the "retry until connected, but don't hang on Shutdown and don't lose queued Sends"
-/// control flow, independent of what "connect" actually does — `try_connect_fn` is injected so
-/// this can be unit-tested deterministically (see the `tests` module below) without real MIDI
-/// hardware. `MidiCommand::Send` payloads observed via `try_recv` while still retrying are
-/// buffered rather than discarded (the bug this function's extraction fixes: a plain
-/// `matches!(command_rx.try_recv(), ...)` peek used to consume-and-drop any `Send` it happened
-/// to see), and returned alongside the connection once `try_connect_fn` succeeds so the caller
-/// can deliver them in order.
-fn run_discovery_loop<C>(
+trait MidiSink {
+    fn send_bytes(&mut self, bytes: &[u8]);
+}
+
+impl MidiSink for (MidiInputConnection<()>, MidiOutputConnection) {
+    fn send_bytes(&mut self, bytes: &[u8]) {
+        if let Err(e) = self.1.send(bytes) {
+            eprintln!("Failed to send SysEx to Console 1: {e}");
+        }
+    }
+}
+
+/// How long one wait for a command lasts before the loop looks at the ports and run loop again.
+const COMMAND_WAIT: Duration = Duration::from_millis(20);
+
+/// Owns the connection for the life of the engine: rescans every `rescan_interval`, (re)connects
+/// whenever the best port pair differs from the connected one, and forwards commands. Sends
+/// issued before the first connection are queued; sends issued between connections are dropped,
+/// because `on_connected` makes the bridge resend its state.
+fn run_port_loop<C: MidiSink>(
     command_rx: &std::sync::mpsc::Receiver<MidiCommand>,
-    mut try_connect_fn: impl FnMut() -> Option<C>,
-    retry_interval: Duration,
-) -> DiscoveryOutcome<C> {
-    let mut pending_sends: Vec<Vec<u8>> = Vec::new();
+    mut scan: impl FnMut() -> Option<PortKey>,
+    mut connect: impl FnMut(&PortKey) -> Option<C>,
+    mut on_connected: impl FnMut(&str),
+    mut idle: impl FnMut(),
+    rescan_interval: Duration,
+) {
+    let mut current: Option<(PortKey, C)> = None;
+    let mut pending: Option<Vec<Vec<u8>>> = Some(Vec::new());
+    let mut last_scan: Option<std::time::Instant> = None;
 
     loop {
-        match command_rx.try_recv() {
-            Ok(MidiCommand::Send(bytes)) => pending_sends.push(bytes),
-            Ok(MidiCommand::Shutdown) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                return DiscoveryOutcome::ShutdownRequested;
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-
-        match try_connect_fn() {
-            Some(connection) => {
-                return DiscoveryOutcome::Connected {
-                    connection,
-                    pending_sends,
+        if last_scan.is_none_or(|at| at.elapsed() >= rescan_interval) {
+            last_scan = Some(std::time::Instant::now());
+            let best = scan();
+            if best.as_ref() != current.as_ref().map(|(key, _)| key) {
+                if current.take().is_some() {
+                    println!("Console 1 MIDI port lost.");
+                }
+                if let Some(key) = best {
+                    if let Some(mut sink) = connect(&key) {
+                        for bytes in pending.take().unwrap_or_default() {
+                            sink.send_bytes(&bytes);
+                        }
+                        on_connected(&key.name);
+                        current = Some((key, sink));
+                    }
                 }
             }
-            None => {
-                println!("Waiting for Console 1 Fader MIDI ports...");
-                std::thread::sleep(retry_interval);
-            }
         }
+
+        match command_rx.recv_timeout(COMMAND_WAIT.min(rescan_interval)) {
+            Ok(MidiCommand::Send(bytes)) => {
+                if let Some((_, sink)) = current.as_mut() {
+                    sink.send_bytes(&bytes);
+                } else if let Some(queue) = pending.as_mut() {
+                    queue.push(bytes);
+                }
+            }
+            Ok(MidiCommand::Shutdown) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        idle();
     }
 }
 
 fn run_midi_io_thread(
     preferred_names: &'static [&'static str],
-    inbound_tx: tokio::sync::mpsc::UnboundedSender<InboundMidiMessage>,
+    event_tx: tokio::sync::mpsc::UnboundedSender<MidiEvent>,
     command_rx: std::sync::mpsc::Receiver<MidiCommand>,
 ) {
-    let (_conn_in, mut conn_out) = match run_discovery_loop(
+    // CoreMIDI only refreshes this process's port list while the run loop of a thread holding a
+    // notification client is pumped (see `src-tauri`'s `status_gather.rs`).
+    #[cfg(target_os = "macos")]
+    let _notify_client = coremidi::Client::new_with_notifications(
+        "softube-ms-bridge-port-watch",
+        |_: &coremidi::Notification| {},
+    )
+    .ok();
+
+    println!("Looking for the Console 1 MIDI port (is Softube On-Screen Display running?)...");
+    run_port_loop(
         &command_rx,
-        || try_connect(preferred_names, &inbound_tx),
-        Duration::from_millis(MIDI_PORT_RETRY_INTERVAL_MS),
-    ) {
-        DiscoveryOutcome::ShutdownRequested => return,
-        DiscoveryOutcome::Connected {
-            mut connection,
-            pending_sends,
-        } => {
-            println!("Console 1 Fader MIDI ports found.");
-            // Flush anything queued during discovery, in order, before treating the connection
-            // as ready for the normal receive loop below.
-            for bytes in pending_sends {
-                if let Err(e) = connection.1.send(&bytes) {
-                    eprintln!("Failed to send SysEx to Console 1: {e}");
-                }
+        || scan_ports(preferred_names),
+        |key| try_connect(key, &event_tx),
+        |name| {
+            println!("Console 1 MIDI port connected: {name}");
+            let _ = event_tx.send(MidiEvent::Connected {
+                port_name: name.to_string(),
+            });
+        },
+        || {
+            #[cfg(target_os = "macos")]
+            // SAFETY: reading the CoreFoundation run loop mode constant.
+            unsafe {
+                core_foundation::runloop::CFRunLoop::run_in_mode(
+                    core_foundation::runloop::kCFRunLoopDefaultMode,
+                    Duration::ZERO,
+                    false,
+                );
             }
-            connection
-        }
-    };
-
-    while let Ok(command) = command_rx.recv() {
-        match command {
-            MidiCommand::Send(bytes) => {
-                if let Err(e) = conn_out.send(&bytes) {
-                    eprintln!("Failed to send SysEx to Console 1: {e}");
-                }
-            }
-            MidiCommand::Shutdown => break,
-        }
-    }
-
-    conn_out.close();
-    // `_conn_in` closes (and the port is released) when it drops at the end of this scope.
+        },
+        Duration::from_millis(MIDI_PORT_RESCAN_INTERVAL_MS),
+    );
 }
 
-/// Find and connect both Console 1 ports in one attempt. Returns `None` on ANY failure —
-/// ports not found, or found-but-connect-failed (e.g. hardware unplugged mid-handshake) — so
-/// the caller's retry loop treats both cases identically instead of panicking on the latter.
+fn scan_ports(preferred_names: &[&str]) -> Option<PortKey> {
+    let midi_in = MidiInput::new("Softube MS Bridge").ok()?;
+    let midi_out = MidiOutput::new("Softube MS Bridge").ok()?;
+    let in_ports = midi_in.ports();
+    let in_names: Vec<String> = in_ports
+        .iter()
+        .map(|p| midi_in.port_name(p).unwrap_or_default())
+        .collect();
+    let out_ports = midi_out.ports();
+    let out_names: Vec<String> = out_ports
+        .iter()
+        .map(|p| midi_out.port_name(p).unwrap_or_default())
+        .collect();
+    let in_idx = find_matching_port_index(&in_names, preferred_names)?;
+    let out_idx = find_matching_port_index(&out_names, preferred_names)?;
+    Some(PortKey {
+        name: in_names[in_idx].clone(),
+        in_id: in_ports[in_idx].id(),
+        out_id: out_ports[out_idx].id(),
+    })
+}
+
+/// Connect both ports of `key`. Returns `None` on ANY failure (port gone again, connect
+/// refused) so the next rescan simply retries.
 fn try_connect(
-    preferred_names: &[&str],
-    inbound_tx: &tokio::sync::mpsc::UnboundedSender<InboundMidiMessage>,
+    key: &PortKey,
+    event_tx: &tokio::sync::mpsc::UnboundedSender<MidiEvent>,
 ) -> Option<(MidiInputConnection<()>, MidiOutputConnection)> {
-    let (mut midi_in, in_port, midi_out, out_port) = try_open_ports(preferred_names)?;
+    let mut midi_in = MidiInput::new("Softube MS Bridge").ok()?;
+    let midi_out = MidiOutput::new("Softube MS Bridge").ok()?;
+    let in_port = midi_in.find_port_by_id(&key.in_id)?;
+    let out_port = midi_out.find_port_by_id(&key.out_id)?;
     midi_in.ignore(Ignore::None);
-    let inbound_tx = inbound_tx.clone();
+    let event_tx = event_tx.clone();
     let conn_in = midi_in
         .connect(
             &in_port,
             "Softube MS Bridge (in)",
-            move |stamp, message, _| {
-                let _ = inbound_tx.send((stamp, message.to_vec()));
+            move |_, message, _| {
+                let _ = event_tx.send(MidiEvent::Message(message.to_vec()));
             },
             (),
         )
@@ -182,136 +238,97 @@ fn try_connect(
     Some((conn_in, conn_out))
 }
 
-type OpenedPorts = (
-    MidiInput,
-    midir::MidiInputPort,
-    MidiOutput,
-    midir::MidiOutputPort,
-);
-
-fn try_open_ports(preferred_names: &[&str]) -> Option<OpenedPorts> {
-    let midi_in = MidiInput::new("Softube MS Bridge").ok()?;
-    let in_ports = midi_in.ports();
-    let in_names: Vec<String> = in_ports
-        .iter()
-        .filter_map(|p| midi_in.port_name(p).ok())
-        .collect();
-    let in_idx = find_matching_port_index(&in_names, preferred_names)?;
-
-    let midi_out = MidiOutput::new("Softube MS Bridge").ok()?;
-    let out_ports = midi_out.ports();
-    let out_names: Vec<String> = out_ports
-        .iter()
-        .filter_map(|p| midi_out.port_name(p).ok())
-        .collect();
-    let out_idx = find_matching_port_index(&out_names, preferred_names)?;
-
-    Some((
-        midi_in,
-        in_ports[in_idx].clone(),
-        midi_out,
-        out_ports[out_idx].clone(),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
-    /// Regression test for the bug where `Send` commands received while the discovery loop was
-    /// still retrying got silently consumed and dropped by a `try_recv()` used as a non-
-    /// destructive peek. `try_connect_fn` simulates "port not found yet" for the first two
-    /// attempts (matching the real retry loop's shape) before succeeding, with a zero-length
-    /// retry interval so the test runs instantly — no real MIDI hardware involved.
-    #[test]
-    fn queued_sends_during_discovery_are_delivered_in_order_once_connected() {
-        let (command_tx, command_rx) = std::sync::mpsc::channel::<MidiCommand>();
-        command_tx.send(MidiCommand::Send(vec![1, 2, 3])).unwrap();
-        command_tx.send(MidiCommand::Send(vec![4, 5])).unwrap();
+    type Sent = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
 
-        let mut attempts = 0;
-        let outcome = run_discovery_loop(
-            &command_rx,
-            || {
-                attempts += 1;
-                if attempts < 3 {
+    struct FakeSink(String, Sent);
+
+    impl MidiSink for FakeSink {
+        fn send_bytes(&mut self, bytes: &[u8]) {
+            self.1.borrow_mut().push((self.0.clone(), bytes.to_vec()));
+        }
+    }
+
+    fn key(name: &str, id: &str) -> Option<PortKey> {
+        Some(PortKey {
+            name: name.to_string(),
+            in_id: id.to_string(),
+            out_id: id.to_string(),
+        })
+    }
+
+    /// Runs the loop against a scripted sequence of scan results, one per rescan, sending one
+    /// message after each scan and shutting down once the script ends.
+    fn run_script(script: Vec<Option<PortKey>>) -> (Vec<String>, Vec<(String, Vec<u8>)>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sent: Sent = Default::default();
+        let mut connected = Vec::new();
+        let mut script = script.into_iter();
+        let mut tick = 0u8;
+        run_port_loop(
+            &rx,
+            || match script.next() {
+                Some(found) => {
+                    tick += 1;
+                    tx.send(MidiCommand::Send(vec![tick])).unwrap();
+                    found
+                }
+                None => {
+                    tx.send(MidiCommand::Shutdown).unwrap();
                     None
-                } else {
-                    Some(42)
                 }
             },
-            Duration::from_millis(0),
+            |port: &PortKey| Some(FakeSink(port.in_id.clone(), sent.clone())),
+            |name: &str| connected.push(name.to_string()),
+            || {},
+            Duration::ZERO,
         );
-
-        match outcome {
-            DiscoveryOutcome::Connected {
-                connection,
-                pending_sends,
-            } => {
-                assert_eq!(connection, 42);
-                assert_eq!(pending_sends, vec![vec![1, 2, 3], vec![4, 5]]);
-            }
-            DiscoveryOutcome::ShutdownRequested => {
-                panic!("expected Connected once try_connect_fn succeeds")
-            }
-        }
-        assert_eq!(attempts, 3);
+        let sent = sent.borrow().clone();
+        (connected, sent)
     }
 
-    /// `Shutdown` received during discovery must still return immediately (the case the
-    /// original consuming-`try_recv()` peek was written to handle) — the fix for lost `Send`s
-    /// must not reintroduce a hang here.
     #[test]
-    fn shutdown_during_discovery_returns_immediately() {
-        let (command_tx, command_rx) = std::sync::mpsc::channel::<MidiCommand>();
-        command_tx.send(MidiCommand::Shutdown).unwrap();
-
-        let mut attempts = 0;
-        let outcome = run_discovery_loop(
-            &command_rx,
-            || {
-                attempts += 1;
-                None::<()>
-            },
-            Duration::from_millis(0),
-        );
-
-        assert!(matches!(outcome, DiscoveryOutcome::ShutdownRequested));
-        assert_eq!(
-            attempts, 0,
-            "should return before ever attempting to connect"
-        );
+    fn sends_queued_before_the_first_connection_are_delivered_in_order() {
+        let (_, sent) = run_script(vec![None, None, key("A", "1")]);
+        let bytes: Vec<u8> = sent.iter().flat_map(|(_, b)| b.clone()).collect();
+        assert_eq!(bytes, vec![1, 2, 3]);
     }
 
-    /// A `Send` queued before `Shutdown` arrives has no destination (the port was never found),
-    /// but the important guarantee is still upheld: the loop doesn't panic or hang, it just
-    /// reports `ShutdownRequested` — there's nowhere to flush a pending Send to in this case.
     #[test]
-    fn send_followed_by_shutdown_during_discovery_does_not_hang() {
-        let (command_tx, command_rx) = std::sync::mpsc::channel::<MidiCommand>();
-        command_tx.send(MidiCommand::Send(vec![9, 9])).unwrap();
-        command_tx.send(MidiCommand::Shutdown).unwrap();
-
-        let outcome = run_discovery_loop(&command_rx, || None::<()>, Duration::from_millis(0));
-
-        assert!(matches!(outcome, DiscoveryOutcome::ShutdownRequested));
+    fn an_unchanged_port_is_not_reconnected() {
+        let (connected, _) = run_script(vec![key("A", "1"), key("A", "1"), key("A", "1")]);
+        assert_eq!(connected, vec!["A"]);
     }
 
-    /// Sender dropping (disconnect) during discovery must also return immediately, matching the
-    /// original `Err(TryRecvError::Disconnected)` handling.
     #[test]
-    fn disconnected_sender_during_discovery_returns_immediately() {
-        let (command_tx, command_rx) = std::sync::mpsc::channel::<MidiCommand>();
-        drop(command_tx);
+    fn a_recreated_port_with_the_same_name_is_reconnected() {
+        let (connected, sent) = run_script(vec![key("A", "1"), key("A", "2")]);
+        assert_eq!(connected, vec!["A", "A"]);
+        assert_eq!(sent.last().unwrap().0, "2");
+    }
 
-        let outcome = run_discovery_loop(&command_rx, || None::<()>, Duration::from_millis(0));
+    #[test]
+    fn a_vanished_port_is_dropped_and_sends_meanwhile_are_discarded() {
+        let (connected, sent) = run_script(vec![key("A", "1"), None, key("A", "2")]);
+        assert_eq!(connected, vec!["A", "A"]);
+        let bytes: Vec<u8> = sent.iter().flat_map(|(_, b)| b.clone()).collect();
+        assert_eq!(bytes, vec![1, 3], "message 2 belongs to the dead session");
+    }
 
-        assert!(matches!(outcome, DiscoveryOutcome::ShutdownRequested));
+    #[test]
+    fn a_better_port_appearing_later_takes_over() {
+        let (connected, _) = run_script(vec![key("hardware", "1"), key("virtual", "2")]);
+        assert_eq!(connected, vec!["hardware", "virtual"]);
     }
 
     #[test]
     fn matches_exact_substring() {
-        let names = vec!["Console 1 Fader Mk III DAW".to_string()];
+        let names = vec!["Softube OSD DAW".to_string()];
         assert_eq!(
             find_matching_port_index(&names, DEFAULT_PREFERRED_PORT_NAMES),
             Some(0)
@@ -322,7 +339,7 @@ mod tests {
     fn matches_when_preferred_name_is_a_substring_of_a_longer_port_name() {
         let names = vec![
             "IAC Driver Bus 1".to_string(),
-            "Console 1 Fader Mk III DAW Port 1".to_string(),
+            "Softube OSD DAW Port 1".to_string(),
         ];
         assert_eq!(
             find_matching_port_index(&names, DEFAULT_PREFERRED_PORT_NAMES),
@@ -333,9 +350,32 @@ mod tests {
     #[test]
     fn returns_first_match_when_multiple_ports_match() {
         let names = vec![
-            "Console 1 Fader Mk III DAW A".to_string(),
-            "Console 1 Fader Mk III DAW B".to_string(),
+            "Softube OSD DAW A".to_string(),
+            "Softube OSD DAW B".to_string(),
         ];
+        assert_eq!(
+            find_matching_port_index(&names, DEFAULT_PREFERRED_PORT_NAMES),
+            Some(0)
+        );
+    }
+
+    /// The On-Screen Display (2.6.48) denies the handshake on the hardware's own DAW port, which
+    /// is enumerated before the virtual one.
+    #[test]
+    fn skips_the_hardware_daw_port_for_the_osd_virtual_port() {
+        let names = vec![
+            "Console 1 Fader Mk III DAW FA0000000000".to_string(),
+            "Softube OSD DAW".to_string(),
+        ];
+        assert_eq!(
+            find_matching_port_index(&names, DEFAULT_PREFERRED_PORT_NAMES),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn falls_back_to_the_hardware_port_when_there_is_no_virtual_port() {
+        let names = vec!["Console 1 Fader Mk III DAW FA0000000000".to_string()];
         assert_eq!(
             find_matching_port_index(&names, DEFAULT_PREFERRED_PORT_NAMES),
             Some(0)
@@ -353,7 +393,7 @@ mod tests {
 
     #[test]
     fn matching_is_case_sensitive() {
-        let names = vec!["console 1 fader mk iii daw".to_string()];
+        let names = vec!["softube osd daw".to_string()];
         assert_eq!(
             find_matching_port_index(&names, DEFAULT_PREFERRED_PORT_NAMES),
             None

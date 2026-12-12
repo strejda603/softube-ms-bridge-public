@@ -19,10 +19,11 @@ use crate::bare_update_queue::BareUpdateQueue;
 use crate::channel_data_message::{parse_channel_data_get_message, MsFormat};
 use crate::lifecycle::Lifecycle;
 use crate::control_messages::{
-    decide_control_actions, parse_active_meters, parse_control_message, ControlAction,
-    ParsedControlMessage,
+    decide_control_actions, parse_control_message, parse_meter_request, ControlAction,
+    MeterTransport, ParsedControlMessage,
 };
 use crate::echo_suppression::EchoSuppressionTracker;
+use crate::meter_cc::build_meter_cc_messages;
 use crate::metering2_message::{
     affected_metered_object_ids, build_metering2_subscribe_body, compute_slot_meter_norm,
     normalize_metering2_values, MeterDbCache, METERING2_SUBSCRIPTION_ID,
@@ -31,7 +32,7 @@ use crate::midi_dsp_dispatch::{
     handle_midi_comp_update, handle_midi_eq_update, handle_midi_filter_update,
 };
 use crate::midi_io::{
-    spawn_midi_engine, InboundMidiMessage, MidiCommand, MidiEngineHandle,
+    spawn_midi_engine, MidiCommand, MidiEngineHandle, MidiEvent,
     DEFAULT_PREFERRED_PORT_NAMES,
 };
 use crate::midi_mixer_dispatch::{
@@ -87,7 +88,12 @@ const MS_WRITE_FLUSH_DELAY: std::time::Duration = std::time::Duration::from_mill
 const EQ_BAND_COUNT: usize = 4;
 /// Max entries per outbound `trackBatch` SysEx message — matches `index.js`'s
 /// `CONSOLE1_FULL_TRACK_BATCH_CHUNK_SIZE`.
-const FULL_TRACK_BATCH_CHUNK_SIZE: usize = 100;
+const FULL_TRACK_BATCH_CHUNK_SIZE: usize = 10;
+
+/// Console 1 DAW protocol versions announced in the handshake: 1.3 for 2.6.48 and newer, which
+/// is reached through the On-Screen Display port, and 1.2 for older versions on the Fader's port.
+const DAW_PROTOCOL_NEW: [u8; 2] = [1, 3];
+const DAW_PROTOCOL_OLD: [u8; 2] = [1, 2];
 /// How long shutdown waits for the WS engine to finish its close handshake before giving up
 /// and exiting anyway. No JS counterpart — JS's `msWebSocket.close()` is fire-and-forget and
 /// the process exits immediately after.
@@ -229,10 +235,15 @@ struct BridgeState {
     /// MS channels seen at least once during the current initialization window — drives
     /// early-finalize. Matches JS's `initSeenMsChannels`.
     init_seen_ms_channels: HashSet<i64>,
-    /// Console 1 object IDs currently selected for metering (via hardware's `activeMeters`
-    /// control message). Replaced wholesale on every `activeMeters` message, never merged --
-    /// matches JS's `meteredObjectIds = new Set()` reset in `handleConsole1ControlJson`.
-    metered_object_ids: HashSet<usize>,
+    /// Metered Console 1 object IDs, each mapped to its meter CC index -- its position in the
+    /// most recent `activeTracks` control message. Replaced wholesale on every such message.
+    meter_index_by_object_id: HashMap<usize, usize>,
+    /// Set by whichever meter request Console 1 last sent.
+    meter_transport: MeterTransport,
+    /// Version offered in the handshake; see `handle_port_connected`.
+    protocol_version: [u8; 2],
+    /// Stops a denied handshake from alternating between the two versions forever.
+    tried_both_protocols: bool,
     /// The MS channel list from the most recently sent metering2 subscribe request, in the
     /// same order as that request's `params` array. Inbound metering2 pushes are positional
     /// against this list (index 0 of an inbound value list corresponds to this list's first
@@ -380,7 +391,7 @@ fn rebuild_layout_and_reset_caches(state: &mut BridgeState) {
     state.sends_mode_ms_send_index = None;
     state.sends_mode_subscribed_ms_send_index = None;
     state.input_send_state.clear();
-    state.metered_object_ids = HashSet::new();
+    state.meter_index_by_object_id = HashMap::new();
     state.metering2_param_ms_channels = Vec::new();
     state.meter_db_cache = MeterDbCache::new();
 }
@@ -507,7 +518,7 @@ fn update_metering2_subscription(state: &mut BridgeState) {
         return;
     }
     let (channels, body) = build_metering2_subscribe_body(
-        &state.metered_object_ids,
+        &state.meter_index_by_object_id.keys().copied().collect(),
         &state.layout,
         state.config.metering2_interval_ms,
     );
@@ -515,16 +526,44 @@ fn update_metering2_subscription(state: &mut BridgeState) {
     ws_send_json(state, body);
 }
 
-/// Immediately (within one 20ms flush-timer tick, via a force-sent queue entry) re-affirms the
-/// current meter value for every active, currently-metered track. Port of JS's
-/// `batchSendChangedMeters` -- uses the existing `UpdateQueue` (force-sent) instead of JS's
-/// direct synchronous SysEx send: a raw hand-built `trackBatch` payload would bypass this
-/// codebase's `ConsoleTrackFields`-enforced outbound allowlist safety net.
-fn batch_send_changed_meters(state: &mut BridgeState) {
-    if state.metered_object_ids.is_empty() {
-        return;
+/// Sends one metered track's value the way Console 1 asked for it. SysEx meters go through the
+/// update queue (`force` bypasses the OSD gate); CC meters go straight out. Console 1's CC meters
+/// are stereo; this bridge has one value per slot and sends it to both sides.
+fn send_meter(
+    state: &mut BridgeState,
+    object_id: usize,
+    track_id: String,
+    norm: f64,
+    force: bool,
+    midi_tx: &std::sync::mpsc::Sender<MidiCommand>,
+) {
+    match state.meter_transport {
+        MeterTransport::Sysex => {
+            let partial = HashMap::from([("meter".to_string(), json!([norm]))]);
+            state.update_queue.queue(track_id, partial, force);
+        }
+        MeterTransport::MidiCc => {
+            if !force && !state.osd_enabled {
+                return;
+            }
+            let Some(messages) = state
+                .meter_index_by_object_id
+                .get(&object_id)
+                .and_then(|&index| build_meter_cc_messages(index, norm))
+            else {
+                return;
+            };
+            for message in messages {
+                let _ = midi_tx.send(MidiCommand::Send(message.to_vec()));
+            }
+        }
     }
-    let object_ids: Vec<usize> = state.metered_object_ids.iter().copied().collect();
+}
+
+/// Re-sends the current meter value of every active, currently-metered track -- needed whenever
+/// `activeTracks` changes, since that reassigns the meter indexes.
+fn batch_send_changed_meters(state: &mut BridgeState, midi_tx: &std::sync::mpsc::Sender<MidiCommand>) {
+    let object_ids: Vec<usize> = state.meter_index_by_object_id.keys().copied().collect();
     for object_id in object_ids {
         let Some(slot) = state.layout.get(object_id).cloned() else {
             continue;
@@ -533,26 +572,39 @@ fn batch_send_changed_meters(state: &mut BridgeState) {
         if !track.is_active {
             continue;
         }
-        let mut partial = HashMap::new();
-        partial.insert("meter".to_string(), json!(track.meter));
-        state.update_queue.queue(track.track_id.clone(), partial, true);
+        let norm = track.meter.first().copied().unwrap_or(0.0);
+        send_meter(state, object_id, track.track_id, norm, true, midi_tx);
     }
 }
 
-/// Handles a Console 1 `activeMeters` control message: rebuilds `metered_object_ids` from the
-/// given track ID list (unresolvable track IDs are silently skipped, matching JS's
-/// `getObjectIdForTrackId` returning `undefined`), then (re)subscribes to metering2 and
-/// immediately re-affirms the current meter values for the newly metered tracks. Port of the
-/// `activeMeters` branch of `handleConsole1ControlJson` (`index.js:3065-3075`).
-fn handle_active_meters_message(track_ids: Vec<String>, state: &mut BridgeState) {
-    let metered: HashSet<usize> = track_ids
+/// Handles a Console 1 `activeTracks` control message: rebuilds the meter index map
+/// (unresolvable track IDs are skipped but still occupy their position), then (re)subscribes to
+/// metering2 and re-sends the current meter values under the new indexes.
+fn handle_meter_request(
+    (transport, track_ids): (MeterTransport, Vec<String>),
+    state: &mut BridgeState,
+    midi_tx: &std::sync::mpsc::Sender<MidiCommand>,
+) {
+    state.meter_transport = transport;
+    handle_active_tracks_message(track_ids, state, midi_tx);
+}
+
+fn handle_active_tracks_message(
+    track_ids: Vec<String>,
+    state: &mut BridgeState,
+    midi_tx: &std::sync::mpsc::Sender<MidiCommand>,
+) {
+    state.meter_index_by_object_id = track_ids
         .iter()
-        .filter_map(|track_id| state.track_cache.object_id_for_track_id(track_id))
+        .enumerate()
+        .filter_map(|(index, track_id)| {
+            let object_id = state.track_cache.object_id_for_track_id(track_id)?;
+            Some((object_id, index))
+        })
         .collect();
-    state.metered_object_ids = metered;
 
     update_metering2_subscription(state);
-    batch_send_changed_meters(state);
+    batch_send_changed_meters(state, midi_tx);
 }
 
 /// Minimum meter-norm delta (Console 1's 0..1 meter scale) that's worth re-queuing an update
@@ -571,11 +623,15 @@ const METER_NORM_CHANGE_THRESHOLD: f64 = 0.001;
 /// existing meter value, this function computes a genuinely new meter value and must persist it
 /// back via `store_track` before queuing, since `clone_or_create_track` returns an owned clone,
 /// not a live reference into the cache.
-fn apply_meter_updates_for_ms_channels(state: &mut BridgeState, ms_channels: &[i64]) {
+fn apply_meter_updates_for_ms_channels(
+    state: &mut BridgeState,
+    ms_channels: &[i64],
+    midi_tx: &std::sync::mpsc::Sender<MidiCommand>,
+) {
     let affected = affected_metered_object_ids(
         ms_channels,
         &state.object_ids_by_ms_channel,
-        &state.metered_object_ids,
+        &state.meter_index_by_object_id.keys().copied().collect(),
     );
     for object_id in affected {
         let Some(slot) = state.layout.get(object_id).cloned() else {
@@ -590,11 +646,9 @@ fn apply_meter_updates_for_ms_channels(state: &mut BridgeState, ms_channels: &[i
         let prev = track.meter.first().copied();
         if prev.is_none_or(|p| (p - next).abs() > METER_NORM_CHANGE_THRESHOLD) {
             track.meter = vec![next];
-            let mut partial = HashMap::new();
-            partial.insert("meter".to_string(), json!(track.meter));
             let track_id = track.track_id.clone();
             store_track(state, object_id, track);
-            state.update_queue.queue(track_id, partial, false);
+            send_meter(state, object_id, track_id, next, false, midi_tx);
         }
     }
 }
@@ -622,6 +676,50 @@ fn send_sysex_and_log(
         let _ = event_tx.send(BridgeEvent::Log(format!("SysEx data: {hex}")));
     }
     let _ = midi_tx.send(MidiCommand::Send(frame));
+}
+
+fn send_handshake(
+    state: &BridgeState,
+    midi_tx: &std::sync::mpsc::Sender<MidiCommand>,
+    event_tx: &mpsc::UnboundedSender<BridgeEvent>,
+) {
+    send_sysex_and_log(
+        midi_tx,
+        event_tx,
+        state.config.log_json,
+        &json!({"handshake": {"dawName": "Mixing Station", "protocolVersion": state.protocol_version}}),
+    );
+}
+
+/// A MIDI port pair was (re)connected, so Console 1 may know nothing: pick the protocol version
+/// that fits the port, forget its meter indexes and do what a `RESET` from it would.
+///
+/// Returns `true` when the caller must arm the init-flush timer.
+#[must_use]
+fn handle_port_connected(
+    port_name: &str,
+    state: &mut BridgeState,
+    midi_tx: &std::sync::mpsc::Sender<MidiCommand>,
+    event_tx: &mpsc::UnboundedSender<BridgeEvent>,
+) -> bool {
+    let _ = event_tx.send(BridgeEvent::Log(format!(
+        "MIDI port connected: {port_name}"
+    )));
+    state.protocol_version = if port_name.contains("Softube OSD") {
+        DAW_PROTOCOL_NEW
+    } else {
+        DAW_PROTOCOL_OLD
+    };
+    state.meter_index_by_object_id = HashMap::new();
+    let mut must_arm_init_flush = false;
+    for action in decide_control_actions(
+        ParsedControlMessage::Reset,
+        state.lifecycle,
+        state.has_sent_initial_track_dump,
+    ) {
+        must_arm_init_flush |= handle_control_message(action, state, midi_tx, event_tx);
+    }
+    must_arm_init_flush
 }
 
 fn subscribe_to_channel_data(state: &BridgeState, path: &str, format: &str) {
@@ -810,7 +908,7 @@ fn finish_ws_connect(
     state.sends_mode_ms_send_index = None;
     state.sends_mode_subscribed_ms_send_index = None;
     state.input_send_state.clear();
-    state.metered_object_ids = HashSet::new();
+    state.meter_index_by_object_id = HashMap::new();
     state.metering2_param_ms_channels = Vec::new();
     state.meter_db_cache = MeterDbCache::new();
     // Unconditional on every connect, including an auto-reconnect with no Stop in between:
@@ -823,12 +921,7 @@ fn finish_ws_connect(
     refresh_dsp_fields_for_real_channels(state);
 
     state.osd_enabled = false;
-    send_sysex_and_log(
-        midi_tx,
-        event_tx,
-        state.config.log_json,
-        &json!({"handshake": {"dawName": "Mixing Station", "protocolVersion": [1, 2]}}),
-    );
+    send_handshake(state, midi_tx, event_tx);
     let _ = event_tx.send(BridgeEvent::Log("Console 1 handshake sent.".to_string()));
 
     true
@@ -1259,8 +1352,8 @@ fn handle_ws_message(
     }
 
     // Metering pushes are recognised here so they can't fall through into channel-data
-    // parsing. The subscription itself is triggered by Console 1's `activeMeters` control
-    // message (`handle_active_meters_message`, C1→bridge direction) -- this branch only
+    // parsing. The subscription itself is triggered by Console 1's `activeTracks` control
+    // message (`handle_active_tracks_message`, C1→bridge direction) -- this branch only
     // handles the resulting inbound MS→bridge pushes.
     if path.starts_with("/console/metering2/") {
         let id: Option<i64> = path.rsplit('/').next().and_then(|s| s.parse().ok());
@@ -1285,7 +1378,7 @@ fn handle_ws_message(
         let changed_channels = state.meter_db_cache.apply_updates(&updates);
 
         if !changed_channels.is_empty() {
-            apply_meter_updates_for_ms_channels(state, &changed_channels);
+            apply_meter_updates_for_ms_channels(state, &changed_channels, midi_tx);
         }
         return false;
     }
@@ -1617,14 +1710,26 @@ fn handle_control_message(
             let _ = event_tx.send(BridgeEvent::Log("Disabling OSD.".to_string()));
             false
         }
+        ControlAction::RetryHandshake => {
+            if state.tried_both_protocols {
+                let _ = event_tx.send(BridgeEvent::Log(
+                    "Console 1 denied the handshake.".to_string(),
+                ));
+                return false;
+            }
+            state.tried_both_protocols = true;
+            state.protocol_version = if state.protocol_version == DAW_PROTOCOL_NEW {
+                DAW_PROTOCOL_OLD
+            } else {
+                DAW_PROTOCOL_NEW
+            };
+            send_handshake(state, midi_tx, event_tx);
+            false
+        }
         ControlAction::ResendHandshake => {
             state.osd_enabled = false;
-            send_sysex_and_log(
-                midi_tx,
-                event_tx,
-                state.config.log_json,
-                &json!({"handshake": {"dawName": "Mixing Station", "protocolVersion": [1, 2]}}),
-            );
+            state.tried_both_protocols = false;
+            send_handshake(state, midi_tx, event_tx);
             false
         }
         // Port of JS's `finalizeInitialization("handshake ack")` call inside
@@ -1682,10 +1787,10 @@ fn handle_inbound_midi_message(
     }
 
     if let Some(control_msg) = parse_control_message(&parsed) {
-        // RESET/ENABLE/DISABLE all `return` before ever reaching `activeMeters` in JS
-        // (`index.js:3023-3079`) -- a handshake ack does NOT, so `activeMeters` can fire
+        // RESET/ENABLE/DISABLE all `return` before ever reaching `activeTracks` in JS
+        // (`index.js:3023-3079`) -- a handshake ack does NOT, so `activeTracks` can fire
         // alongside a `HandshakeAck` in the same message, but never alongside these three.
-        let skip_active_meters = matches!(
+        let skip_active_tracks = matches!(
             control_msg,
             ParsedControlMessage::Reset
                 | ParsedControlMessage::Enable
@@ -1701,18 +1806,18 @@ fn handle_inbound_midi_message(
                 must_arm_init_flush = true;
             }
         }
-        if !skip_active_meters {
-            if let Some(track_ids) = parse_active_meters(&parsed) {
-                handle_active_meters_message(track_ids, state);
+        if !skip_active_tracks {
+            if let Some(request) = parse_meter_request(&parsed) {
+                handle_meter_request(request, state, midi_tx);
             }
         }
         return must_arm_init_flush;
     }
-    if let Some(track_ids) = parse_active_meters(&parsed) {
-        // Neither a recognized `cmd` nor a handshake ack matched, but `activeMeters` is
+    if let Some(request) = parse_meter_request(&parsed) {
+        // Neither a recognized `cmd` nor a handshake ack matched, but `activeTracks` is
         // present on its own -- matches JS's independent-if fall-through (no `cmd`/`handshake`
-        // branch matched, `if (parsed.activeMeters)` is still checked).
-        handle_active_meters_message(track_ids, state);
+        // branch matched, `if (parsed.activeTracks)` is still checked).
+        handle_meter_request(request, state, midi_tx);
         return false;
     }
 
@@ -1897,13 +2002,16 @@ pub fn spawn_bridge_runtime(initial_config: RuntimeConfig) -> BridgeRuntimeHandl
             ms_write_queue: MsWriteQueue::new(),
             object_ids_by_ms_channel,
             init_seen_ms_channels: HashSet::new(),
-            metered_object_ids: HashSet::new(),
+            meter_index_by_object_id: HashMap::new(),
+            meter_transport: MeterTransport::MidiCc,
+            protocol_version: DAW_PROTOCOL_NEW,
+            tried_both_protocols: false,
             metering2_param_ms_channels: Vec::new(),
             meter_db_cache: MeterDbCache::new(),
         };
 
         let (inbound_tx, mut inbound_rx) =
-            tokio::sync::mpsc::unbounded_channel::<InboundMidiMessage>();
+            tokio::sync::mpsc::unbounded_channel::<MidiEvent>();
         let engine: MidiEngineHandle =
             spawn_midi_engine(DEFAULT_PREFERRED_PORT_NAMES, inbound_tx).await;
 
@@ -1973,7 +2081,22 @@ pub fn spawn_bridge_runtime(initial_config: RuntimeConfig) -> BridgeRuntimeHandl
                     Some(BridgeCommand::Shutdown) | None => break,
                 },
                 received = inbound_rx.recv() => match received {
-                    Some((_stamp, message)) => {
+                    Some(MidiEvent::Connected { port_name }) => {
+                        if handle_port_connected(&port_name, &mut state, &engine.command_tx, &event_tx) {
+                            init_flush_armed = true;
+                            init_flush_timer.as_mut().reset(tokio::time::Instant::now() + FORCE_RESYNC_FLUSH_DELAY);
+                        }
+                        arm_queue_flush_timers(
+                            &state,
+                            &mut update_flush_armed,
+                            update_flush_timer.as_mut(),
+                            &mut bare_flush_armed,
+                            bare_flush_timer.as_mut(),
+                            &mut ms_write_flush_armed,
+                            ms_write_flush_timer.as_mut(),
+                        );
+                    }
+                    Some(MidiEvent::Message(message)) => {
                         if state.config.log_json {
                             let _ = event_tx.send(BridgeEvent::Log(format!(
                                 "Received MIDI message: {message:?}"
@@ -2486,7 +2609,10 @@ mod tests {
             ms_write_queue: MsWriteQueue::new(),
             object_ids_by_ms_channel,
             init_seen_ms_channels: HashSet::new(),
-            metered_object_ids: HashSet::new(),
+            meter_index_by_object_id: HashMap::new(),
+            meter_transport: MeterTransport::MidiCc,
+            protocol_version: DAW_PROTOCOL_NEW,
+            tried_both_protocols: false,
             metering2_param_ms_channels: Vec::new(),
             meter_db_cache: MeterDbCache::new(),
         }
@@ -2496,7 +2622,7 @@ mod tests {
     fn update_metering2_subscription_does_nothing_when_not_connected() {
         let mut state = running_state_without_ws_engine();
         state.ws_connected = false;
-        state.metered_object_ids = [10].into_iter().collect();
+        state.meter_index_by_object_id = [(10, 0)].into_iter().collect();
         update_metering2_subscription(&mut state);
         assert!(state.metering2_param_ms_channels.is_empty());
     }
@@ -2506,47 +2632,129 @@ mod tests {
         let mut state = running_state_without_ws_engine();
         state.ws_connected = true;
         // Object ID 0 is the first real Input slot in the default layout, MS channel 0.
-        state.metered_object_ids = [0].into_iter().collect();
+        state.meter_index_by_object_id = [(0, 0)].into_iter().collect();
         update_metering2_subscription(&mut state);
         assert_eq!(state.metering2_param_ms_channels, vec![0]);
     }
 
     #[test]
-    fn handle_active_meters_message_replaces_metered_object_ids_wholesale() {
+    fn handle_active_tracks_message_replaces_metered_object_ids_wholesale() {
         let mut state = running_state_without_ws_engine();
         state.ws_connected = true;
-        state.metered_object_ids = [999].into_iter().collect(); // stale, unrelated object ID
+        state.meter_index_by_object_id = [(999, 0)].into_iter().collect(); // stale, unrelated object ID
         let slot = state.layout[10].clone();
         let input_track_id = clone_or_create_track(&mut state, 10, &slot).track_id;
-        handle_active_meters_message(vec![input_track_id], &mut state);
-        assert_eq!(state.metered_object_ids, [10].into_iter().collect());
+        let (midi_tx, _midi_rx) = std::sync::mpsc::channel();
+        handle_active_tracks_message(vec![input_track_id], &mut state, &midi_tx);
+        assert_eq!(state.meter_index_by_object_id, [(10, 0)].into_iter().collect());
     }
 
     #[test]
-    fn handle_active_meters_message_ignores_unresolvable_track_ids() {
+    fn handle_active_tracks_message_ignores_unresolvable_track_ids() {
         let mut state = running_state_without_ws_engine();
         state.ws_connected = true;
-        handle_active_meters_message(vec!["NOT-A-REAL-TRACK-ID".to_string()], &mut state);
-        assert!(state.metered_object_ids.is_empty());
+        let (midi_tx, _midi_rx) = std::sync::mpsc::channel();
+        handle_active_tracks_message(vec!["NOT-A-REAL-TRACK-ID".to_string()], &mut state, &midi_tx);
+        assert!(state.meter_index_by_object_id.is_empty());
     }
 
     #[test]
-    fn handle_active_meters_message_queues_a_forced_meter_update_for_active_metered_tracks() {
+    fn handle_active_tracks_message_sends_meter_cc_at_the_list_position() {
         let mut state = running_state_without_ws_engine();
         state.ws_connected = true;
         let slot = state.layout[10].clone();
-        let track = clone_or_create_track(&mut state, 10, &slot);
-        assert!(track.is_active, "the default Input slot at object_id 10 must be active for this test to be meaningful");
+        let mut track = clone_or_create_track(&mut state, 10, &slot);
+        assert!(track.is_active);
+        track.meter = vec![1.0];
         let track_id = track.track_id.clone();
+        store_track(&mut state, 10, track);
 
-        handle_active_meters_message(vec![track_id.clone()], &mut state);
+        let (midi_tx, midi_rx) = std::sync::mpsc::channel();
+        // An unresolvable first entry must not shift the second entry's meter index.
+        handle_active_tracks_message(vec![String::new(), track_id], &mut state, &midi_tx);
 
-        let all = state.update_queue.take_all();
-        let entry = all.iter().find(|(id, _)| id == &track_id);
-        assert!(entry.is_some(), "expected a queued update for the metered track");
-        let (_id, queued) = entry.unwrap();
-        assert!(queued.force_send, "batchSendChangedMeters's port must force-send");
-        assert!(queued.fields.contains_key("meter"));
+        assert_eq!(sent_midi(&midi_rx)[0], vec![0xb0, 2, 127]);
+        assert!(state.update_queue.is_empty());
+    }
+
+    fn sent_handshake_versions(rx: &std::sync::mpsc::Receiver<MidiCommand>) -> Vec<serde_json::Value> {
+        sent_midi(rx)
+            .iter()
+            .filter_map(|frame| parse_sysex_json(frame))
+            .filter_map(|msg| msg.get("handshake")?.get("protocolVersion").cloned())
+            .collect()
+    }
+
+    fn connect_port(state: &mut BridgeState, name: &str) -> std::sync::mpsc::Receiver<MidiCommand> {
+        let (midi_tx, midi_rx) = std::sync::mpsc::channel();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel::<BridgeEvent>();
+        let _ = handle_port_connected(name, state, &midi_tx, &event_tx);
+        midi_rx
+    }
+
+    #[test]
+    fn connecting_the_osd_port_handshakes_with_the_new_protocol() {
+        let mut state = running_state_without_ws_engine();
+        state.meter_index_by_object_id = [(10, 0)].into_iter().collect();
+        let rx = connect_port(&mut state, "Softube OSD DAW");
+        assert_eq!(sent_handshake_versions(&rx), vec![json!([1, 3])]);
+        assert!(state.meter_index_by_object_id.is_empty());
+    }
+
+    #[test]
+    fn connecting_the_hardware_port_handshakes_with_the_old_protocol() {
+        let mut state = running_state_without_ws_engine();
+        let rx = connect_port(&mut state, "Console 1 Fader Mk III DAW");
+        assert_eq!(sent_handshake_versions(&rx), vec![json!([1, 2])]);
+    }
+
+    #[test]
+    fn a_denied_handshake_tries_the_other_version_once() {
+        let mut state = running_state_without_ws_engine();
+        let rx = connect_port(&mut state, "Softube OSD DAW");
+        sent_midi(&rx);
+        let (midi_tx, midi_rx) = std::sync::mpsc::channel();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel::<BridgeEvent>();
+        let denied = build_sysex_frame(&json!({"handshake": {"ack": false}}));
+        handle_inbound_midi_message(&denied, &mut state, &midi_tx, &event_tx);
+        handle_inbound_midi_message(&denied, &mut state, &midi_tx, &event_tx);
+        assert_eq!(sent_handshake_versions(&midi_rx), vec![json!([1, 2])]);
+    }
+
+    #[test]
+    fn older_firmware_gets_meters_in_sysex_not_cc() {
+        let mut state = running_state_without_ws_engine();
+        state.ws_connected = true;
+        let slot = state.layout[10].clone();
+        let track_id = clone_or_create_track(&mut state, 10, &slot).track_id;
+        let (midi_tx, midi_rx) = std::sync::mpsc::channel();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel::<BridgeEvent>();
+        let raw = build_sysex_frame(&json!({"activeMeters": [track_id.clone()]}));
+        handle_inbound_midi_message(&raw, &mut state, &midi_tx, &event_tx);
+        assert!(sent_midi(&midi_rx).is_empty());
+        let queued = state.update_queue.take_all();
+        let (_, update) = queued.iter().find(|(id, _)| *id == track_id).unwrap();
+        assert!(update.force_send && update.fields.contains_key("meter"));
+
+        handle_ws_message(
+            &mut state,
+            r#"{"path":"/console/metering2/0","body":{"v":[-6.0]}}"#,
+            &midi_tx,
+            &event_tx,
+        );
+        assert!(sent_midi(&midi_rx).is_empty());
+        let queued = state.update_queue.take_all();
+        let (_, update) = queued.iter().find(|(id, _)| *id == track_id).unwrap();
+        assert!(!update.force_send && update.fields.contains_key("meter"));
+    }
+
+    fn sent_midi(rx: &std::sync::mpsc::Receiver<MidiCommand>) -> Vec<Vec<u8>> {
+        rx.try_iter()
+            .filter_map(|command| match command {
+                MidiCommand::Send(bytes) => Some(bytes),
+                MidiCommand::Shutdown => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -2556,7 +2764,7 @@ mod tests {
         let slot = state.layout[10].clone();
         let track_id = clone_or_create_track(&mut state, 10, &slot).track_id;
 
-        let parsed = json!({"cmd": "RESET", "activeMeters": [track_id]});
+        let parsed = json!({"cmd": "RESET", "activeTracks": [track_id]});
         let (midi_tx, _midi_rx) = std::sync::mpsc::channel();
         let (event_tx, _event_rx) = mpsc::unbounded_channel::<BridgeEvent>();
         let raw = build_sysex_frame(&parsed);
@@ -2564,7 +2772,7 @@ mod tests {
         handle_inbound_midi_message(&raw, &mut state, &midi_tx, &event_tx);
 
         assert!(
-            state.metered_object_ids.is_empty(),
+            state.meter_index_by_object_id.is_empty(),
             "RESET must return before activeMeters is ever checked, matching JS"
         );
     }
@@ -2576,14 +2784,14 @@ mod tests {
         let slot = state.layout[10].clone();
         let track_id = clone_or_create_track(&mut state, 10, &slot).track_id;
 
-        let parsed = json!({"activeMeters": [track_id]});
+        let parsed = json!({"activeTracks": [track_id]});
         let (midi_tx, _midi_rx) = std::sync::mpsc::channel();
         let (event_tx, _event_rx) = mpsc::unbounded_channel::<BridgeEvent>();
         let raw = build_sysex_frame(&parsed);
 
         handle_inbound_midi_message(&raw, &mut state, &midi_tx, &event_tx);
 
-        assert_eq!(state.metered_object_ids, [10].into_iter().collect());
+        assert_eq!(state.meter_index_by_object_id, [(10, 0)].into_iter().collect());
     }
 
     #[test]
@@ -2593,14 +2801,14 @@ mod tests {
         let slot = state.layout[10].clone();
         let track_id = clone_or_create_track(&mut state, 10, &slot).track_id;
 
-        let parsed = json!({"handshake": {"ack": true}, "activeMeters": [track_id]});
+        let parsed = json!({"handshake": {"ack": true}, "activeTracks": [track_id]});
         let (midi_tx, _midi_rx) = std::sync::mpsc::channel();
         let (event_tx, _event_rx) = mpsc::unbounded_channel::<BridgeEvent>();
         let raw = build_sysex_frame(&parsed);
 
         handle_inbound_midi_message(&raw, &mut state, &midi_tx, &event_tx);
 
-        assert_eq!(state.metered_object_ids, [10].into_iter().collect());
+        assert_eq!(state.meter_index_by_object_id, [(10, 0)].into_iter().collect());
     }
 
     #[test]
@@ -2621,7 +2829,7 @@ mod tests {
         state.ws_connected = true;
         let slot = state.layout[0].clone();
         clone_or_create_track(&mut state, 0, &slot);
-        state.metered_object_ids = [0].into_iter().collect();
+        state.meter_index_by_object_id = [(0, 0)].into_iter().collect();
         update_metering2_subscription(&mut state);
         assert_eq!(state.metering2_param_ms_channels, vec![0]);
 
@@ -2636,21 +2844,21 @@ mod tests {
     }
 
     #[test]
-    fn metering2_push_updates_meter_db_cache_and_queues_a_meter_update() {
+    fn metering2_push_updates_meter_db_cache_and_sends_meter_cc() {
         let mut state = running_state_without_ws_engine();
         state.ws_connected = true;
+        state.osd_enabled = true;
         let slot = state.layout[0].clone(); // object_id 0, an Input slot, MS channel 0
         let track = clone_or_create_track(&mut state, 0, &slot);
         assert!(track.is_active);
-        let track_id = track.track_id.clone();
 
         // Subscribe to object_id 0 first, so metering2_param_ms_channels/object_ids_by_ms_channel
         // line up the way a real activeMeters message would have set them up.
-        state.metered_object_ids = [0].into_iter().collect();
+        state.meter_index_by_object_id = [(0, 0)].into_iter().collect();
         update_metering2_subscription(&mut state);
         assert_eq!(state.metering2_param_ms_channels, vec![0]);
 
-        let (midi_tx, _midi_rx) = std::sync::mpsc::channel();
+        let (midi_tx, midi_rx) = std::sync::mpsc::channel();
         let (event_tx, _event_rx) = mpsc::unbounded_channel::<BridgeEvent>();
         let text = r#"{"path":"/console/metering2/0","body":{"v":[-6.0]}}"#;
         let armed = handle_ws_message(&mut state, text, &midi_tx, &event_tx);
@@ -2661,28 +2869,21 @@ mod tests {
             Some(-6.0),
             "the cache must be updated with the new dB value"
         );
-        let all = state.update_queue.take_all();
-        let entry = all.iter().find(|(id, _)| id == &track_id);
-        assert!(entry.is_some(), "expected a queued meter update for the affected track");
-        let (_id, queued) = entry.unwrap();
-        assert!(
-            !queued.force_send,
-            "applyMeterUpdatesForMsChannels's port uses a plain (non-forced) queue call"
-        );
-        assert!(queued.fields.contains_key("meter"));
+        assert_eq!(sent_midi(&midi_rx).len(), 4, "one meter = four CC messages");
     }
 
     #[test]
-    fn metering2_push_below_change_threshold_does_not_requeue() {
+    fn metering2_push_below_change_threshold_does_not_resend() {
         let mut state = running_state_without_ws_engine();
         state.ws_connected = true;
+        state.osd_enabled = true;
         let slot = state.layout[10].clone();
         clone_or_create_track(&mut state, 10, &slot);
-        state.metered_object_ids = [10].into_iter().collect();
+        state.meter_index_by_object_id = [(10, 0)].into_iter().collect();
         update_metering2_subscription(&mut state);
         state.update_queue.take_all();
 
-        let (midi_tx, _midi_rx) = std::sync::mpsc::channel();
+        let (midi_tx, midi_rx) = std::sync::mpsc::channel();
         let (event_tx, _event_rx) = mpsc::unbounded_channel::<BridgeEvent>();
         // First push establishes -6.0dB.
         handle_ws_message(
@@ -2691,7 +2892,7 @@ mod tests {
             &midi_tx,
             &event_tx,
         );
-        state.update_queue.take_all();
+        sent_midi(&midi_rx);
         // Second push is a 0.04dB delta -- within the cache's 0.05dB threshold, so
         // meter_db_cache.apply_updates must report no change and this must not re-queue.
         handle_ws_message(
@@ -2700,11 +2901,11 @@ mod tests {
             &midi_tx,
             &event_tx,
         );
-        assert!(state.update_queue.is_empty());
+        assert!(sent_midi(&midi_rx).is_empty());
     }
 
     #[test]
-    fn metering2_binary_push_updates_meter_db_cache_and_queues_a_meter_update() {
+    fn metering2_binary_push_updates_meter_db_cache_and_sends_meter_cc() {
         // Real Mixing Station always sends JSON (`v`) in practice -- this bridge never requests
         // binary (`METERING2_BINARY` is hardcoded `false`, matching JS) -- but JS's own comment
         // notes "some MS versions/configs may send binary payloads even if we asked for JSON",
@@ -2715,16 +2916,16 @@ mod tests {
 
         let mut state = running_state_without_ws_engine();
         state.ws_connected = true;
+        state.osd_enabled = true;
         let slot = state.layout[0].clone(); // object_id 0, an Input slot, MS channel 0
         let track = clone_or_create_track(&mut state, 0, &slot);
         assert!(track.is_active);
-        let track_id = track.track_id.clone();
 
-        state.metered_object_ids = [0].into_iter().collect();
+        state.meter_index_by_object_id = [(0, 0)].into_iter().collect();
         update_metering2_subscription(&mut state);
         assert_eq!(state.metering2_param_ms_channels, vec![0]);
 
-        let (midi_tx, _midi_rx) = std::sync::mpsc::channel();
+        let (midi_tx, midi_rx) = std::sync::mpsc::channel();
         let (event_tx, _event_rx) = mpsc::unbounded_channel::<BridgeEvent>();
 
         // decode_metering2_binary packs big-endian i16 values scaled by 100 -- a reading of
@@ -2743,26 +2944,24 @@ mod tests {
             Some(-6.0),
             "the binary-decoded dB value must reach the cache, same as a JSON push does"
         );
-        let all = state.update_queue.take_all();
-        let entry = all.iter().find(|(id, _)| id == &track_id);
-        assert!(entry.is_some(), "expected a queued meter update from a binary push");
-        assert!(entry.unwrap().1.fields.contains_key("meter"));
+        assert_eq!(sent_midi(&midi_rx).len(), 4, "one meter = four CC messages");
     }
 
     #[test]
-    fn metering2_push_within_norm_threshold_does_not_requeue_even_when_cache_registers_a_change() {
+    fn metering2_push_within_norm_threshold_does_not_resend_even_when_cache_registers_a_change() {
         let mut state = running_state_without_ws_engine();
         state.ws_connected = true;
+        state.osd_enabled = true;
         let slot = state.layout[10].clone();
         let mut track = clone_or_create_track(&mut state, 10, &slot);
         let existing_norm = crate::metering_utils::db_to_console1_meter_norm(-6.0);
         track.meter = vec![existing_norm];
         store_track(&mut state, 10, track);
 
-        state.metered_object_ids = [10].into_iter().collect();
+        state.meter_index_by_object_id = [(10, 0)].into_iter().collect();
         update_metering2_subscription(&mut state);
 
-        let (midi_tx, _midi_rx) = std::sync::mpsc::channel();
+        let (midi_tx, midi_rx) = std::sync::mpsc::channel();
         let (event_tx, _event_rx) = mpsc::unbounded_channel::<BridgeEvent>();
         // First-ever push to this channel -- meter_db_cache.apply_updates reports it as "changed"
         // (prev is None on first write), but the resulting norm is identical to what track.meter
@@ -2773,7 +2972,7 @@ mod tests {
             &midi_tx,
             &event_tx,
         );
-        assert!(state.update_queue.is_empty());
+        assert!(sent_midi(&midi_rx).is_empty());
     }
 
     #[test]
@@ -2788,7 +2987,7 @@ mod tests {
         clone_or_create_track(&mut state, 0, &slot_a);
         clone_or_create_track(&mut state, 1, &slot_b);
 
-        state.metered_object_ids = [0, 1].into_iter().collect();
+        state.meter_index_by_object_id = [(0, 0), (1, 1)].into_iter().collect();
         update_metering2_subscription(&mut state);
         // Confirm the subscription really has 2 channels, in ascending sorted order (per
         // build_metering2_subscribe_body's doc comment), before relying on positional pairing.
@@ -2842,13 +3041,13 @@ mod tests {
     #[test]
     fn rebuild_layout_and_reset_caches_resets_metering_state() {
         let mut state = running_state_without_ws_engine();
-        state.metered_object_ids = [10].into_iter().collect();
+        state.meter_index_by_object_id = [(10, 0)].into_iter().collect();
         state.metering2_param_ms_channels = vec![0, 1, 2];
         state.meter_db_cache.apply_updates(&[(0, -20.0)]);
 
         rebuild_layout_and_reset_caches(&mut state);
 
-        assert!(state.metered_object_ids.is_empty());
+        assert!(state.meter_index_by_object_id.is_empty());
         assert!(state.metering2_param_ms_channels.is_empty());
         assert_eq!(state.meter_db_cache.get(0), None);
     }
@@ -2968,7 +3167,7 @@ mod tests {
     fn finish_ws_connect_resets_metering_state() {
         let mut state = running_state_without_ws_engine();
         state.ws_connected = true;
-        state.metered_object_ids = [10].into_iter().collect();
+        state.meter_index_by_object_id = [(10, 0)].into_iter().collect();
         state.metering2_param_ms_channels = vec![0, 1, 2];
         state.meter_db_cache.apply_updates(&[(0, -20.0)]);
         let (midi_tx, _midi_rx) = std::sync::mpsc::channel();
@@ -2976,7 +3175,7 @@ mod tests {
 
         finish_ws_connect(&mut state, &midi_tx, &event_tx);
 
-        assert!(state.metered_object_ids.is_empty());
+        assert!(state.meter_index_by_object_id.is_empty());
         assert!(state.metering2_param_ms_channels.is_empty());
         assert_eq!(state.meter_db_cache.get(0), None);
     }
