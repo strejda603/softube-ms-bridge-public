@@ -1,4 +1,4 @@
-//! First-run import of the settings and presets written by the Electron app (2.x and older).
+//! First-run import of the settings and presets written by the Electron app (1.x).
 //! That app kept them in `<user config dir>/Softube Console 1 MS Bridge/`; this one keeps them
 //! under Tauri's `app_config_dir()`. The old files are only read, never changed.
 

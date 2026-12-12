@@ -68,7 +68,8 @@ No lint script exists for Rust beyond `cargo clippy` (not wired into a script �
   `app_config_dir()`, manages saved presets (`presets.rs`), polls process-presence status for
   the topbar's 2 status dots (`status_gather.rs`), checks the public repo's GitHub Releases for
   a newer version (`update_checker.rs`, wired via the `check_for_update`/`open_download`
-  commands), parses the `--lang` launch flag (`cli_args.rs`), and installs graceful shutdown for
+  commands), parses the `--lang` launch flag (`cli_args.rs`), imports the Electron app's
+  settings and presets on first run (`legacy_import.rs`), and installs graceful shutdown for
   both window-close and Ctrl+C/SIGINT.
 - **`src/`** — the Svelte 5 (runes) + TypeScript frontend the Tauri GUI serves: app shell,
   Connection/Track-Layout/Sends-&-Colors/Presets tabs, a collapsible log drawer, i18n
@@ -83,6 +84,21 @@ DSP-section fields are `{value: ...}`-wrapped. `docs/softube_common.js` (Softube
 MIDI Remote driver script, same protocol) is the reference for field names Console 1 can
 send/receive — useful when extending coverage, but verify against real hardware before trusting
 it, per the note below.
+
+Two Console 1 software generations are supported (table in `README.md`, "Console 1 versions"):
+
+- **Port:** `midi_io.rs` prefers On-Screen Display's virtual port `Softube OSD DAW` and falls back
+  to the Fader's `Console 1 Fader Mk III DAW` (which answers `ack: false` since 2.6.48). One thread
+  rescans every second and reconnects when a port vanishes, is recreated or a better one appears,
+  pumping the CoreMIDI run loop so the port list stays current. Each connect makes `runtime.rs`
+  (`handle_port_connected`) redo the handshake and resend state.
+- **Handshake:** protocol 1.3 on the virtual port, 1.2 on the Fader port; a denial tries the other
+  one once.
+- **Meters:** `activeTracks` means 14-bit MIDI CC numbered by list position (`meter_cc.rs`);
+  `activeMeters` (older) means a `meter` field in `trackBatch`. See `MeterTransport`.
+
+`docs/softube_common.js` is protocol 1.1; the current driver scripts are embedded in the Softube
+On-Screen Display app binary.
 
 **Hard constraint discovered the hard way**: this specific Fader Mk III unit's firmware
 rejects the **entire** outbound `trackBatch` SysEx message if it contains *any* field name

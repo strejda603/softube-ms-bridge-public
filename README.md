@@ -22,6 +22,7 @@ It mirrors track state (name/color/volume/mute/solo/pan/selection + meters) and 
 - [Update check](#update-check)
 - [Track layout (banks + ordering)](#track-layout-banks--ordering)
 - [Sends](#sends)
+- [Console 1 versions](#console-1-versions)
 - [Metering](#metering)
 - [Bridge lifecycle (GUI mode)](#bridge-lifecycle-gui-mode)
 - [Shutdown behavior](#shutdown-behavior)
@@ -33,7 +34,8 @@ It mirrors track state (name/color/volume/mute/solo/pan/selection + meters) and 
 - [Rust](https://www.rust-lang.org/tools/install) (stable toolchain, via `rustup`) — needed to build/run either binary
 - [Node.js](https://nodejs.org/en) (current LTS) — only needed to build the Svelte frontend for the desktop GUI, not for the headless CLI
 - Mixing Station with WebSocket API enabled/reachable (default is `ws://localhost:8080`)
-- Softube On-Screen Display app installed
+- Softube On-Screen Display app installed and running (both Console 1 software generations are
+  supported, see [Console 1 versions](#console-1-versions))
 - Softube Console 1 Fader Mk III connected
 
 ## Quick start (headless CLI)
@@ -44,7 +46,7 @@ It mirrors track state (name/color/volume/mute/solo/pan/selection + meters) and 
 
 2. Confirm in the logs:
 
-   - It opens the Console 1 MIDI input/output ports
+   - `Console 1 MIDI port connected: …` and `"handshake":{"ack":true}` (with `LOG_JSON=1`)
    - It connects to Mixing Station WebSocket
 
 Configuration is read from `bridge-config.json` in the current directory (override the path with
@@ -62,6 +64,14 @@ The desktop app is built with [Tauri](https://tauri.app/) v2 (Rust shell) and
   `npm install && npm run tauri dev`
 
 - Run a built app: see [Building the desktop app](#building-the-desktop-app) below.
+
+### Upgrading from the Electron app (1.x)
+
+On start, the app imports the old app's settings and presets from `Softube Console 1 MS Bridge/`
+in the user config directory (macOS: `~/Library/Application Support/`). Settings are imported only
+while the new app has no saved settings, presets only while it has no presets folder, so nothing is
+overwritten and deleted presets stay deleted. The old files are not changed. `bridge-cli` does not
+import.
 
 ### Command-line arguments
 
@@ -179,6 +189,11 @@ intentionally out of scope — it stays English-only, same as most server/daemon
 
 ## Track layout (banks + ordering)
 
+The desktop editor shows each input and bus with its name from the mixer, and reads the names
+and counts from the connected mixer by itself (when it
+opens, on tab switches, and when Mixing Station or the URL changes). **Read from mixer** does the
+same on demand. While Mixing Station is unreachable, the last known names and counts are kept.
+
 Console 1 Fader Mk III has 10 faders, so the bridge builds 10-wide banks.
 
 - Input banks: based on `inputTrackOrder` (supports stereo groups).
@@ -237,9 +252,29 @@ When the mode changes, the bridge logs it:
 - `[Mode] SENDS active (msSendIndex=…, bus=…)`
 - `[Mode] STANDARD active`
 
+## Console 1 versions
+
+Two generations of Console 1 software are supported. The bridge detects which one it is talking to;
+there is nothing to configure.
+
+| | 2.6.48 and newer | Older |
+|---|---|---|
+| MIDI port | `Softube OSD DAW` (virtual, from On-Screen Display) | `Console 1 Fader Mk III DAW` |
+| Handshake | DAW protocol 1.3 | DAW protocol 1.2 |
+| Meter request | `activeTracks` | `activeMeters` |
+| Meter values | 14-bit MIDI CC | `meter` field in `trackBatch` SysEx |
+| Verified on hardware | yes, with 2.6.48 | with the earlier bridge release; not re-tested with this one |
+
+- The virtual port is preferred whenever it exists; the Fader's own port is the fallback.
+- If a handshake is denied, the other protocol version is tried once.
+- The meter style follows the request Console 1 sends.
+- The bridge rescans the ports every second, so it reconnects and resends its state after
+  On-Screen Display is restarted or the Fader is replugged. No bridge restart needed.
+
 ## Metering
 
-The bridge supports Console 1 meter requests (`activeMeters`) using Mixing Station `metering2`.
+Console 1 lists the tracks it wants metered, the bridge reads their levels through Mixing Station
+`metering2` and sends them back the way that Console 1 version expects (see below).
 It converts dB values into Console 1’s expected 0..1 peak-like meter value.
 
 ## Bridge lifecycle (GUI mode)
@@ -271,7 +306,9 @@ binary:
 ## Troubleshooting
 
 - “MIDI port not found”:
-  - The bridge looks for ports containing `Console 1 Fader Mk III DAW`.
+  - The bridge looks for `Softube OSD DAW` first, then `Console 1 Fader Mk III DAW`.
+  - With Console 1 2.6.48 or newer, On-Screen Display must be running with virtual MIDI enabled;
+    the Fader's own port denies the handshake.
   - If your system reports a different name, adjust `DEFAULT_PREFERRED_PORT_NAMES` in
     [`crates/bridge-core/src/midi_io.rs`](crates/bridge-core/src/midi_io.rs).
 
