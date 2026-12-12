@@ -12,7 +12,7 @@ use bridge_core::runtime::{spawn_bridge_runtime, BridgeCommand, BridgeEvent};
 use bridge_core::status_monitor::StatusSnapshot;
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::{mpsc, Notify};
@@ -392,11 +392,10 @@ fn get_launch_args(cli_args: tauri::State<cli_args::CliArgs>) -> cli_args::CliAr
 }
 
 /// Sends `BridgeCommand::Shutdown` and waits (bounded) for the runtime to confirm it's done --
-/// shared by the window-close handler and the Ctrl+C/SIGINT handler below, since both need the
-/// identical sequence, just triggered by a different event. Callers are responsible for
-/// destroying any window and calling `app_handle.exit(0)` afterward -- this function only runs
-/// the runtime-shutdown half, not process teardown, since the Ctrl+C caller has no window to
-/// destroy.
+/// shared by the window-close handler, the Ctrl+C/SIGINT and SIGTERM handlers and the final
+/// `RunEvent::Exit`, since all need the identical sequence, just triggered by a different event.
+/// This function only runs the runtime-shutdown half; destroying windows and exiting the process
+/// is up to the caller.
 async fn graceful_shutdown(app_handle: &tauri::AppHandle) {
     // AppState is managed asynchronously in setup(), not synchronously before the window/signal
     // handler exists -- a shutdown trigger landing in that narrow startup window has no runtime
@@ -658,8 +657,17 @@ pub fn run() {
             check_for_update,
             open_download,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            // macOS Quit (Cmd+Q, the Dock menu, logout) terminates the app without a
+            // window-close event or a signal, so this is its only chance to reset Console 1.
+            // After the other two shutdown paths the runtime is already gone and this
+            // returns at once.
+            if let RunEvent::Exit = event {
+                tauri::async_runtime::block_on(graceful_shutdown(app_handle));
+            }
+        });
 }
 
 #[cfg(test)]
